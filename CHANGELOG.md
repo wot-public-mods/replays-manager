@@ -1,5 +1,8 @@
 # Changelog
 
+## v3.9.1
+* fix(results): restore reward breakdowns from replays
+
 ## v3.9.0
 * fix(gui): register replay views through the GUI loader
 

@@ -130,7 +130,6 @@ class ParserController(object):
 					pVehicle['appliedPremiumCreditsFactor100'] = pVehicle.get('appliedPremiumCreditsFactor100', 100)
 					pVehicle['premiumXPFactor100'] = pVehicle.get('premiumXPFactor100', 100)
 					pVehicle['appliedPremiumXPFactor100'] = pVehicle.get('appliedPremiumXPFactor100', 100)
-					pVehicle['additionalXPFactor10'] = pVehicle.get('additionalXPFactor10', 10)
 					pVehicle['originalCreditsToDraw'] = pVehicle.get('originalCreditsToDraw', \
 																				pVehicle.get('creditsToDraw', 0))
 					# 1.5 fixes

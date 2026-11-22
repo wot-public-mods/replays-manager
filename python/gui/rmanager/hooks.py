@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2015-2026 Andrii Andrushchyshyn
 
+import json
 import struct
 
 from BattleReplay import BattleReplay
@@ -102,108 +103,161 @@ if g_dataCollector:
 	from gui.mods.mod_rmanager import __version__
 	g_dataCollector.addSoloMod('replays_manager', __version__)
 
-# Add missing battle result fields (creditsReplay, xpReply, freeXpReplay, goldReplay, fortResource, crystalReplay)
-# See BattleReplay.py onBattleResultsReceived method
 
-def makeIndex(paramIndex, paramSubIndex, secondParamIndex):
-	if not ValueReplayConnector._bitCoder.checkFit(0, paramIndex):
-		raise AssertionError
-	if not ValueReplayConnector._bitCoder.checkFit(1, paramSubIndex):
-		raise AssertionError
-	if not ValueReplayConnector._bitCoder.checkFit(2, secondParamIndex):
-		raise AssertionError
-	return ValueReplayConnector._bitCoder.emplace(paramIndex, paramSubIndex, secondParamIndex)
+# Rebuild the economy records omitted from saved battle results.
+# See BattleReplay.py onBattleResultsReceived method.
 
-def nameToIndex(name):
-	return battle_results_config['allResults'].indexOf(name)
+def packReplay(steps):
+	schema = battle_results_config['allResults']
+	replay = []
+	for operator, name, subIndex, coefficient in steps:
+		paramIndex = schema.indexOf(name)
+		coefficientIndex = schema.indexOf(coefficient) if coefficient else 0
+		if not all(ValueReplayConnector._bitCoder.checkFit(slot, index)
+				   for slot, index in enumerate((paramIndex, subIndex, coefficientIndex))):
+			raise ValueError('Replay index does not fit for %s' % name)
+		index = ValueReplayConnector.makeIndex(paramIndex, subIndex, coefficientIndex)
+		replay.append(op.makeStepCompDescr(operator, index))
+	return struct.pack('<H%sI' % len(replay), len(replay), *replay)
 
-def makeStepCompDescr(operator, index):
-	return (index << 4) + (operator & 15)
+def factorSteps(results, names, includeZero=()):
+	supported = battle_results_config['allResults'].names()
+	return [(op.FACTOR, name, 0, None) for name in names
+			if name in supported and name in results and (results[name] or name in includeZero)]
 
-def pack(value):
-	size = len(value)
-	return struct.pack(('<H%sI' % size), size, *value)
+def replayEvents(results, name):
+	if name not in battle_results_config['allResults'].names():
+		return ()
+	entries = results.get(name)
+	if not isinstance(entries, (list, tuple)) or not ValueReplayConnector._bitCoder.checkFit(1, len(entries)):
+		return ()
+	# ValueReplayConnector scans the entire list when resolving an event by name.
+	if any(not isinstance(entry, (list, tuple)) or len(entry) != 2
+		   or not isinstance(entry[0], basestring) or not isinstance(entry[1], (int, long, float))
+		   for entry in entries):
+		return ()
+	return entries
+
+def eventSteps(results, amountList, factorList=None):
+	steps = []
+	for operator, name in ((op.FACTOR, factorList), (op.ADD, amountList)):
+		steps.extend((operator, name, index, None) for index, _ in enumerate(replayEvents(results, name), 1))
+	return steps
 
 def genCreditsReplay(results):
-	replay = []
-	replay.append(makeStepCompDescr(op.SET, makeIndex(nameToIndex('originalCredits'), 0, 0)))
-	replay.append(makeStepCompDescr(op.MUL, makeIndex(nameToIndex('appliedPremiumCreditsFactor100'), 0, 0)))
-	replay.append(makeStepCompDescr(op.SUBCOEFF, makeIndex(nameToIndex('originalCreditsPenalty'), 0,
-															nameToIndex('appliedPremiumCreditsFactor100'))))
-	replay.append(makeStepCompDescr(op.SUBCOEFF, makeIndex(nameToIndex('originalCreditsContributionOut'), 0,
-															nameToIndex('appliedPremiumCreditsFactor100'))))
-	replay.append(makeStepCompDescr(op.ADDCOEFF, makeIndex(nameToIndex('originalCreditsContributionIn'), 0,
-															nameToIndex('appliedPremiumCreditsFactor100'))))
-	replay.append(makeStepCompDescr(op.ADDCOEFF, makeIndex(nameToIndex('originalCreditsToDraw'), 0,
-															nameToIndex('appliedPremiumCreditsFactor100'))))
-	replay.append(makeStepCompDescr(op.TAG, makeIndex(nameToIndex('subtotalCredits'), 0, 0)))
-	if 'premSquadCreditsFactor100' in results and results['premSquadCreditsFactor100'] != 0:
-		replay.append(makeStepCompDescr(op.ADD, makeIndex(nameToIndex('originalPremSquadCredits'), 0, 0)))
-		replay.append(makeStepCompDescr(op.SUBCOEFF, makeIndex(nameToIndex('originalCreditsPenaltySquad'), 0,
-																nameToIndex('premSquadCreditsFactor100'))))
-		replay.append(makeStepCompDescr(op.SUBCOEFF, makeIndex(nameToIndex('originalCreditsContributionOutSquad'), 0,
-																nameToIndex('premSquadCreditsFactor100'))))
-		replay.append(makeStepCompDescr(op.ADDCOEFF, makeIndex(nameToIndex('originalCreditsContributionInSquad'), 0,
-																nameToIndex('premSquadCreditsFactor100'))))
-		replay.append(makeStepCompDescr(op.ADDCOEFF, makeIndex(nameToIndex('originalCreditsToDrawSquad'), 0,
-																nameToIndex('premSquadCreditsFactor100'))))
-	if 'boosterCreditsFactor100' in results and results['boosterCreditsFactor100'] != 0:
-		replay.append(makeStepCompDescr(op.FACTOR, makeIndex(nameToIndex('boosterCreditsFactor100'), 0, 0)))
-	if results['eventCreditsList']:
-		for x in range(len(results['eventCreditsList'])):
-			replay.append(makeStepCompDescr(op.ADD, makeIndex(nameToIndex('eventCreditsList'), x + 1, 0)))
-	return pack(replay)
+	steps = [
+		(op.SET, 'originalCredits', 0, None),
+		(op.MUL, 'appliedPremiumCreditsFactor100', 0, None),
+		(op.SUBCOEFF, 'originalCreditsPenalty', 0, 'appliedPremiumCreditsFactor100'),
+		(op.SUBCOEFF, 'originalCreditsContributionOut', 0, 'appliedPremiumCreditsFactor100'),
+		(op.ADDCOEFF, 'originalCreditsContributionIn', 0, 'appliedPremiumCreditsFactor100')
+	]
+	if results.get('originalCreditsToDraw'):
+		steps.append((op.ADDCOEFF, 'originalCreditsToDraw', 0, 'appliedPremiumCreditsFactor100'))
+	steps.append((op.TAG, 'subtotalCredits', 0, None))
+	if results.get('premSquadCreditsFactor100'):
+		steps.extend([
+			(op.ADD, 'originalPremSquadCredits', 0, None),
+			(op.SUBCOEFF, 'originalCreditsPenaltySquad', 0, 'premSquadCreditsFactor100'),
+			(op.SUBCOEFF, 'originalCreditsContributionOutSquad', 0, 'premSquadCreditsFactor100'),
+			(op.ADDCOEFF, 'originalCreditsContributionInSquad', 0, 'premSquadCreditsFactor100'),
+			(op.ADDCOEFF, 'originalCreditsToDrawSquad', 0, 'premSquadCreditsFactor100')
+		])
+	steps.extend(factorSteps(results, (
+		'wotPlusCreditsFactor100', 'boosterCreditsFactor100', 'orderCreditsFactor100',
+		'referral20CreditsFactor100', 'wotPlusProBoostCreditsFactor100', 'petSystemCreditsFactor100'
+	), includeZero=('wotPlusCreditsFactor100',)))
+	steps.extend(eventSteps(results, 'eventCreditsList', 'eventCreditsFactor100List'))
+	return packReplay(steps)
+
+def xpBonusSteps(results, factorList=None):
+	steps = []
+	dailyFactor = results.get('dailyXPFactor10')
+	hasDailyBonus = dailyFactor and dailyFactor != 10
+	# The client folds rest bonuses into the daily multiplier.
+	hasDailyStep = hasDailyBonus or (dailyFactor == 10 and any(
+			name.startswith('rest_bonus') for name, _ in replayEvents(results, factorList)))
+	if hasDailyStep:
+		steps.append((op.MUL, 'dailyXPFactor10', 0, None))
+	additionalFactor = results.get('additionalXPFactor10')
+	if additionalFactor and (additionalFactor != 10 or hasDailyBonus):
+		# The client neutralizes this step with 0 after a daily multiplier, or 10 otherwise.
+		steps.append((op.FACTOR if hasDailyStep else op.MUL, 'additionalXPFactor10', 0, None))
+	return steps
+
+def packXPReplay(results, name, steps, optionalFactors, remainingSteps=None):
+	remainingSteps = remainingSteps or []
+	packed = packReplay(steps + remainingSteps)
+	storedXP = results.get(name)
+	if not optionalFactors or storedXP is None:
+		return packed
+	# The saved total reflects XP earned before applying the optional post-battle bonus.
+	for candidate in (packed, packReplay(steps + optionalFactors + remainingSteps)):
+		value = op(ValueReplayConnector(results), name, replay=candidate)
+		if 'additionalXPFactor10' in value:
+			value['additionalXPFactor10'] = 0 if 'dailyXPFactor10' in value else 10
+		if value[name] == storedXP:
+			return candidate
+	return packed
 
 def genXPReplay(results):
-	replay = []
-	replay.append(makeStepCompDescr(op.SET, makeIndex(nameToIndex('originalXP'), 0, 0)))
-	replay.append(makeStepCompDescr(op.MUL, makeIndex(nameToIndex('appliedPremiumXPFactor100'), 0, 0)))
-	replay.append(makeStepCompDescr(op.SUBCOEFF, makeIndex(nameToIndex('originalXPPenalty'), 0,
-															nameToIndex('appliedPremiumXPFactor100'))))
-	replay.append(makeStepCompDescr(op.TAG, makeIndex(nameToIndex('subtotalXP'), 0, 0)))
-	if 'dailyXPFactor10' in results and results['dailyXPFactor10'] != 10:
-		replay.append(makeStepCompDescr(op.MUL, makeIndex(nameToIndex('dailyXPFactor10'), 0, 0)))
-		replay.append(makeStepCompDescr(op.FACTOR, makeIndex(nameToIndex('additionalXPFactor10'), 0, 0)))
-	replay.append(makeStepCompDescr(op.FACTOR, makeIndex(nameToIndex('premiumVehicleXPFactor100'), 0, 0)))
-	if 'squadXPFactor100' in results and results['squadXPFactor100'] != 0:
-		replay.append(makeStepCompDescr(op.FACTOR, makeIndex(nameToIndex('squadXPFactor100'), 0, 0)))
-	if 'boosterXPFactor100' in results and results['boosterXPFactor100'] != 0:
-		replay.append(makeStepCompDescr(op.FACTOR, makeIndex(nameToIndex('boosterXPFactor100'), 0, 0)))
-	if results['eventXPList']:
-		for x in range(len(results['eventXPList'])):
-			replay.append(makeStepCompDescr(op.ADD, makeIndex(nameToIndex('eventXPList'), x + 1, 0)))
-	return pack(replay)
+	steps = [
+		(op.SET, 'originalXP', 0, None),
+		(op.MUL, 'appliedPremiumXPFactor100', 0, None),
+		(op.SUBCOEFF, 'originalXPPenalty', 0, 'appliedPremiumXPFactor100'),
+		(op.TAG, 'subtotalXP', 0, None)
+	]
+	steps.extend(xpBonusSteps(results, 'eventXPFactor100List'))
+	steps.extend(factorSteps(results, (
+		'premiumVehicleXPFactor100', 'squadXPFactor100', 'wotPlusXPFactor100', 'boosterXPFactor100',
+		'orderXPFactor100', 'referral20XPFactor100', 'playerRankXPFactor100', 'wotPlusProBoostXPFactor100'
+	), includeZero=('premiumVehicleXPFactor100', 'wotPlusXPFactor100')))
+	steps.extend(eventSteps(results, 'eventXPList', 'eventXPFactor100List'))
+	return packReplay(steps)
 
 def genFreeXPReplay(results):
-	replay = []
-	replay.append(makeStepCompDescr(op.SET, makeIndex(nameToIndex('originalFreeXP'), 0, 0)))
-	replay.append(makeStepCompDescr(op.MUL, makeIndex(nameToIndex('appliedPremiumXPFactor100'), 0, 0)))
-	replay.append(makeStepCompDescr(op.TAG, makeIndex(nameToIndex('subtotalFreeXP'), 0, 0)))
-	if 'dailyXPFactor10' in results and results['dailyXPFactor10'] != 10:
-		replay.append(makeStepCompDescr(op.MUL, makeIndex(nameToIndex('dailyXPFactor10'), 0, 0)))
-		replay.append(makeStepCompDescr(op.FACTOR, makeIndex(nameToIndex('additionalXPFactor10'), 0, 0)))
-	if 'boosterFreeXPFactor100' in results and results['boosterFreeXPFactor100'] != 0:
-		replay.append(makeStepCompDescr(op.FACTOR, makeIndex(nameToIndex('boosterFreeXPFactor100'), 0, 0)))
-	if results['eventFreeXPList']:
-		for x in range(len(results['eventFreeXPList'])):
-			replay.append(makeStepCompDescr(op.ADD, makeIndex(nameToIndex('eventFreeXPList'), x + 1, 0)))
-	return pack(replay)
+	steps = [
+		(op.SET, 'originalFreeXP', 0, None),
+		(op.MUL, 'appliedPremiumXPFactor100', 0, None),
+		(op.TAG, 'subtotalFreeXP', 0, None)
+	]
+	steps.extend(xpBonusSteps(results, 'eventFreeXPFactor100List'))
+	steps.extend(factorSteps(results, (
+		'wotPlusFreeXPFactor100', 'boosterFreeXPFactor100', 'orderFreeXPFactor100', 'wotPlusProBoostFreeXPFactor100'
+	), includeZero=('wotPlusFreeXPFactor100',)))
+	steps.extend(eventSteps(results, 'eventFreeXPList', 'eventFreeXPFactor100List'))
+	return packXPReplay(results, 'freeXP', steps, factorSteps(results, ('premiumVehicleXPFactor100',)))
+
+def genTmenXPReplay(results):
+	if not all(field in results for field in ('originalTMenXP', 'appliedPremiumTmenXPFactor100', 'subtotalTMenXP')):
+		return None
+	steps = [
+		(op.SET, 'originalTMenXP', 0, None),
+		(op.MUL, 'appliedPremiumTmenXPFactor100', 0, None),
+		(op.TAG, 'subtotalTMenXP', 0, None)
+	]
+	steps.extend(xpBonusSteps(results))
+	steps.extend(factorSteps(results, (
+		'premiumVehicleXPFactor100', 'wotPlusCrewXPFactor100'
+	), includeZero=('premiumVehicleXPFactor100', 'wotPlusCrewXPFactor100')))
+	remainingSteps = factorSteps(results, ('boosterTMenXPFactor100', 'orderTMenXPFactor100', 'wotPlusProBoostCrewXPFactor100'))
+	remainingSteps.extend(eventSteps(results, 'eventTMenXPList', 'eventTMenXPFactor100List'))
+	# Combat XP boosters can contribute to crew XP alongside crew-specific boosters.
+	return packXPReplay(results, 'tmenXP', steps, factorSteps(results, ('boosterXPFactor100',)), remainingSteps)
 
 def genGoldReplay(results):
-	replay = []
-	replay.append(makeStepCompDescr(op.SET, makeIndex(nameToIndex('originalGold'), 0, 0)))
-	if results['eventGoldList']:
-		for x in range(len(results['eventGoldList'])):
-			replay.append(makeStepCompDescr(op.ADD, makeIndex(nameToIndex('eventGoldList'), x + 1, 0)))
-	return pack(replay)
+	steps = [(op.SET, 'originalGold', 0, None)]
+	if 'subtotalGold' in results and replayEvents(results, 'eventGoldFactor100List'):
+		steps.append((op.TAG, 'subtotalGold', 0, None))
+		steps.extend(eventSteps(results, 'eventGoldList', 'eventGoldFactor100List'))
+	else:
+		steps.extend(eventSteps(results, 'eventGoldList'))
+	return packReplay(steps)
 
 def genCrystalReplay(results):
-	replay = []
-	replay.append(makeStepCompDescr(op.SET, makeIndex(nameToIndex('originalCrystal'), 0, 0)))
-	if results['eventCrystalList']:
-		for x in range(len(results['eventCrystalList'])):
-			replay.append(makeStepCompDescr(op.ADD, makeIndex(nameToIndex('eventCrystalList'), x + 1, 0)))
-	return pack(replay)
+	steps = [(op.SET, 'originalCrystal', 0, None)]
+	steps.extend(eventSteps(results, 'eventCrystalList'))
+	return packReplay(steps)
 
 def battle_royale_fix(results):
 	if 'currencies' in results:
@@ -225,10 +279,11 @@ def _EconomicsRecordsChains_addResults(baseMethod, baseObject, intCD, results):
 		results['xpReplay'] = genXPReplay(results)
 	if 'freeXPReplay' in results and not results['freeXPReplay']:
 		results['freeXPReplay'] = genFreeXPReplay(results)
+	if 'tmenXPReplay' in results and not results['tmenXPReplay']:
+		results['tmenXPReplay'] = genTmenXPReplay(results)
 	if 'crystalReplay' in results and not results['crystalReplay']:
 		results['crystalReplay'] = genCrystalReplay(results)
 
-	# TODO replay value rebuild
 	results = battle_royale_fix(results)
 
 	return baseMethod(baseObject, intCD, results)

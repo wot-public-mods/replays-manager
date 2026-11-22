@@ -93,15 +93,21 @@ class ActionsController(object):
 				if arenaUniqueID not in epicMetaGameCtrlABRWS:
 					epicMetaGameCtrlABRWS.add(arenaUniqueID)
 				
+				wasSkippingStatistics = self.skip_statistics
 				self.skip_statistics = True
-				if self.itemsCache.isSynced():
-					self.battleResults.postResult(replayData, False)
-				else:
-					original_isSynced = self.itemsCache.items.isSynced
-					self.itemsCache.items.isSynced = lambda *a, **kw: True
-					self.battleResults.postResult(replayData, False)
-					self.itemsCache.items.isSynced = original_isSynced
-				self.skip_statistics = False
+				try:
+					if self.itemsCache.isSynced():
+						self.battleResults.postResult(replayData, False)
+					else:
+						items = self.itemsCache.items
+						original_isSynced = items.isSynced
+						items.isSynced = lambda *a, **kw: True
+						try:
+							self.battleResults.postResult(replayData, False)
+						finally:
+							items.isSynced = original_isSynced
+				finally:
+					self.skip_statistics = wasSkippingStatistics
 
 			# handler for windows diplay
 			#  ClassicResults
