@@ -68,10 +68,10 @@ class ActionsController(object):
 	def __showBattleResults(self, replayName):
 		try:
 
-			# fix 1.5
+			# fix 2.4.2.1
 			piggyBankCfg = {'multiplier': 0.1}
 			settings = ServicesLocator.lobbyContext.getServerSettings().getSettings()
-			settings[PremiumConfigs.PIGGYBANK] = settings.get(PremiumConfigs.PIGGYBANK, piggyBankCfg)
+			settings[PremiumConfigs.PIGGY_BANK] = settings.get(PremiumConfigs.PIGGY_BANK, piggyBankCfg)
 
 			replayData = yield g_controllers.database.getReplayResultData(replayName)
 			if not replayData:
